@@ -296,8 +296,21 @@ def _validated_model_arguments(validated: BaseModel) -> dict[str, Any]:
     ``model_dump()`` would turn nested Pydantic models and dataclasses back into dicts, so a
     parameter annotated with such a type would receive a dict. Only the fields that were set are
     returned, so the function's own defaults apply to the arguments the model left out (#5934).
+    Fields keep their declaration order, as in ``model_dump()``.
     """
-    return {name: getattr(validated, name) for name in validated.model_fields_set}
+    fields_set = validated.model_fields_set
+    arguments = {name: getattr(validated, name) for name in type(validated).model_fields if name in fields_set}
+    if validated.model_extra:
+        arguments.update(validated.model_extra)
+    return arguments
+
+
+def _tool_argument_json_default(value: Any) -> Any:
+    """Serialize Pydantic model and dataclass tool arguments as JSON objects for telemetry."""
+    if isinstance(value, BaseModel) or (is_dataclass(value) and not isinstance(value, type)):
+        with suppress(Exception):
+            return to_jsonable_python(value, serialize_unknown=True)
+    return str(value)
 
 
 def _contains_opaque_argument_token(token: Any) -> bool:
@@ -1435,7 +1448,9 @@ class FunctionTool(SerializationMixin):
         if emit_tool_call_attrs:
             span_attributes.update({
                 OtelAttr.TOOL_ARGUMENTS: (
-                    json.dumps(serializable_kwargs, default=str, ensure_ascii=False) if serializable_kwargs else "None"
+                    json.dumps(serializable_kwargs, default=_tool_argument_json_default, ensure_ascii=False)
+                    if serializable_kwargs
+                    else "None"
                 )
             })
         with get_function_span(attributes=span_attributes) as span:

@@ -5648,9 +5648,6 @@ async def test_tool_arguments_pydantic_preserves_non_ascii_characters(
     @tool
     def greet_with_model(greeting: Greeting) -> str:
         """Greet with a message contained in a Pydantic model."""
-        # When invoked via the tool's input_model, greeting is passed as a dict
-        if isinstance(greeting, dict):
-            return f"Greeted: {greeting['message']}"
         return f"Greeted: {greeting.message}"
 
     span_exporter.clear()

@@ -23,7 +23,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from datetime import time as datetime_time
 from decimal import Decimal
@@ -256,6 +256,13 @@ def _argument_comparison_token(value: Any) -> Any:
     """Build an immutable, type-aware token without copying argument objects."""
     if isinstance(value, BaseModel):
         return _argument_comparison_token(value.model_dump(exclude_unset=True))
+    if is_dataclass(value) and not isinstance(value, type):
+        dataclass_type = type(value)
+        return (
+            "dataclass",
+            f"{dataclass_type.__module__}.{dataclass_type.__qualname__}",
+            _argument_comparison_token({item.name: getattr(value, item.name) for item in fields(value)}),
+        )
     if isinstance(value, dict):
         return (
             "dict",
@@ -281,6 +288,16 @@ def _argument_comparison_token(value: Any) -> Any:
         return scalar_token
     value_type = cast(type[object], type(value))
     return _OpaqueArgumentToken(f"{value_type.__module__}.{value_type.__qualname__}", id(value))
+
+
+def _validated_model_arguments(validated: BaseModel) -> dict[str, Any]:
+    """Return the arguments a validated input model holds, keeping their converted types.
+
+    ``model_dump()`` would turn nested Pydantic models and dataclasses back into dicts, so a
+    parameter annotated with such a type would receive a dict. Only the fields that were set are
+    returned, so the function's own defaults apply to the arguments the model left out (#5934).
+    """
+    return {name: getattr(validated, name) for name in validated.model_fields_set}
 
 
 def _contains_opaque_argument_token(token: Any) -> bool:
@@ -1034,7 +1051,7 @@ class FunctionTool(SerializationMixin):
                     # apply. Excluding null instead would strip a required nullable
                     # parameter the model deliberately set to null, failing the
                     # invocation on the missing argument (#5934).
-                    parsed_arguments = self.input_model.model_validate(parsed_arguments).model_dump(exclude_unset=True)
+                    parsed_arguments = _validated_model_arguments(self.input_model.model_validate(parsed_arguments))
                     validated_by_model = True
             elif isinstance(arguments, BaseModel):
                 if (
@@ -1050,7 +1067,7 @@ class FunctionTool(SerializationMixin):
                     # in a datetime field serializes to a valid string. Validation reports any
                     # mismatch, so the dump skips pydantic's serializer warnings.
                     parsed_arguments = arguments.model_dump(exclude_unset=True, warnings=False)
-                    parsed_arguments = self.input_model.model_validate(parsed_arguments).model_dump(exclude_unset=True)
+                    parsed_arguments = _validated_model_arguments(self.input_model.model_validate(parsed_arguments))
                     validated_by_model = True
                 else:
                     parsed_arguments = arguments.model_dump(exclude_unset=True)

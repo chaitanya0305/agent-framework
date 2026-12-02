@@ -7,6 +7,7 @@ import math
 import threading
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
 from decimal import Decimal
@@ -6971,6 +6972,73 @@ async def test_agent_runs_approved_tool_with_converted_arguments(
     )
 
     assert received == [(datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc), {"a", "b"})]
+    assert final_response.text == "done"
+
+
+class _ShippingAddress(BaseModel):
+    city: str
+    zip_code: str = "00000"
+
+
+@dataclass
+class _Parcel:
+    weight: int
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+async def test_agent_runs_approved_tool_with_model_and_dataclass_arguments(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    """An approved tool receives Pydantic model and dataclass instances for its annotated parameters."""
+    received: list[tuple[Any, Any]] = []
+
+    @tool(name="ship", approval_mode="always_require")
+    def ship(address: _ShippingAddress, parcels: list[_Parcel]) -> str:
+        received.append((address, parcels))
+        return f"{address.city} {address.zip_code} {parcels[0].weight}"
+
+    function_call = Content.from_function_call(
+        call_id="ship-1",
+        name="ship",
+        arguments='{"address": {"city": "Paris"}, "parcels": [{"weight": 3}]}',
+    )
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=[function_call])],
+            [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=Message(role="assistant", contents=[function_call])),
+            ChatResponse(messages=Message(role="assistant", contents=["done"])),
+        ]
+
+    agent = Agent(client=chat_client_base, tools=[ship], middleware=[_PassthroughFunctionMiddleware()])
+    session = agent.create_session()
+
+    async def run(value: str | Message):
+        if not streaming:
+            return await agent.run(value, session=session)
+        stream = agent.run(value, session=session, stream=True)
+        async for _ in stream:
+            pass
+        return await stream.get_final_response()
+
+    first_response = await run("ship it")
+    approval_request = next(
+        content
+        for message in first_response.messages
+        for content in message.contents
+        if content.type == "function_approval_request"
+    )
+    final_response = await run(
+        Message(role="user", contents=[approval_request.to_function_approval_response(approved=True)])
+    )
+
+    assert received == [(_ShippingAddress(city="Paris"), [_Parcel(weight=3)])]
+    assert type(received[0][0]) is _ShippingAddress
+    assert type(received[0][1][0]) is _Parcel
     assert final_response.text == "done"
 
 

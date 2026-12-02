@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Annotated, Any, Literal, get_args, get_origin
 from unittest.mock import Mock
@@ -487,6 +488,33 @@ async def test_invoke_converts_json_values_to_annotated_python_types(annotation:
 
     assert received == [expected]
     assert type(received[0]) is type(expected)
+
+
+class _ShippingAddress(BaseModel):
+    city: str
+    zip_code: str = "00000"
+
+
+@dataclass
+class _Parcel:
+    weight: int
+
+
+async def test_invoke_passes_model_and_dataclass_parameters_as_instances():
+    """Parameters annotated with a Pydantic model or a dataclass receive instances, not dicts."""
+    received: list[Any] = []
+
+    @tool
+    def ship(address: _ShippingAddress, parcels: list[_Parcel]) -> str:
+        received.append((address, parcels))
+        return f"{address.city} {address.zip_code} {parcels[0].weight}"
+
+    result = await ship.invoke(arguments={"address": {"city": "Paris"}, "parcels": [{"weight": 3}]})
+
+    assert result[0].text == "Paris 00000 3"
+    assert received == [(_ShippingAddress(city="Paris"), [_Parcel(weight=3)])]
+    assert type(received[0][0]) is _ShippingAddress
+    assert type(received[0][1][0]) is _Parcel
 
 
 async def test_invoke_still_rejects_invalid_value_for_pydantic_tool():

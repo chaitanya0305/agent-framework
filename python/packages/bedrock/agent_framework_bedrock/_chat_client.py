@@ -12,7 +12,7 @@ import sys
 from collections import deque
 from collections.abc import AsyncIterable, Awaitable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, Generic, Literal, TypedDict
+from typing import Any, ClassVar, Generic, Literal, TypedDict, cast
 from uuid import uuid4
 
 from agent_framework import (
@@ -696,12 +696,24 @@ class BedrockChatClient(
         return self._convert_prepared_tool_result_to_blocks(parsed_result)
 
     def _convert_prepared_tool_result_to_blocks(self, value: object) -> list[dict[str, Any]]:
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-            blocks: list[dict[str, Any]] = []
-            for item in value:
-                blocks.extend(self._convert_prepared_tool_result_to_blocks(item))
-            return blocks or [{"text": ""}]
-        return [self._normalize_tool_result_value(value)]
+        if not self._is_tool_result_sequence(value):
+            return [self._normalize_tool_result_value(value)]
+        items = list(cast(Sequence[object], value))
+        if not items:
+            # An empty result list is still an answer ("nothing found"), not missing output.
+            return [{"text": "[]"}]
+        # Each top-level item becomes one content block. Nested sequences stay whole: flattening
+        # them would merge rows such as [["Alice", 30], ["Bob", 25]] into unrelated scalars.
+        return [
+            {"text": json.dumps(item, default=str)}
+            if self._is_tool_result_sequence(item)
+            else self._normalize_tool_result_value(item)
+            for item in items
+        ]
+
+    @staticmethod
+    def _is_tool_result_sequence(value: object) -> bool:
+        return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
 
     def _normalize_tool_result_value(self, value: object) -> dict[str, Any]:
         if isinstance(value, dict):

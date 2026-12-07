@@ -1275,10 +1275,25 @@ def test_tool_result_helpers_cover_text_json_and_sequence_values() -> None:
         {"json": {"answer": 1}},
         {"text": "done"},
     ]
-    assert client._convert_prepared_tool_result_to_blocks([]) == [{"text": ""}]
+    assert client._convert_prepared_tool_result_to_blocks([]) == [{"text": "[]"}]
     assert client._normalize_tool_result_value(("a", 2)) == {"json": ["a", 2]}
     assert client._normalize_tool_result_value(Content.from_text(text="hello")) == {"text": "hello"}
     assert client._normalize_tool_result_value(_Serializable()) == {"json": {"value": 1}}
+
+
+def test_tool_result_with_nested_lists_keeps_each_row_intact() -> None:
+    """Rows returned by a tool must reach Bedrock as rows, not as one flat run of scalars."""
+    client = _make_client()
+
+    rows_block = client._convert_content_to_bedrock_block(
+        Content.from_function_result(call_id="call-1", result=json.dumps([["Alice", 30], ["Bob", 25]]))
+    )
+    assert rows_block is not None
+    assert rows_block["toolResult"]["content"] == [{"text": '["Alice", 30]'}, {"text": '["Bob", 25]'}]
+
+    empty_block = client._convert_content_to_bedrock_block(Content.from_function_result(call_id="call-2", result="[]"))
+    assert empty_block is not None
+    assert empty_block["toolResult"]["content"] == [{"text": "[]"}]
 
 
 def test_prepare_tools_parse_message_contents_and_finish_reason_helpers() -> None:

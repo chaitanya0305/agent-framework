@@ -953,6 +953,47 @@ async def test_magentic_stall_and_reset_reach_limits():
     assert output_event.data.text == "Workflow terminated due to reaching maximum reset count."
 
 
+async def test_magentic_zero_max_reset_count_runs_until_a_reset_is_needed():
+    """max_reset_count=0 forbids resets; it must not stop a run that never stalls."""
+    manager = FakeManager(max_reset_count=0)
+    agent = StubAgent(manager.next_speaker_name, "first draft")
+
+    workflow = MagenticBuilder(participants=[agent], manager=manager).build()
+    result = await workflow.run("compose summary")
+
+    outputs = result.get_outputs()
+    assert len(outputs) == 1
+    assert outputs[0].text == manager.FINAL_ANSWER
+
+
+async def test_magentic_reset_limit_allows_the_last_permitted_reset_to_run():
+    """The final permitted reset must be followed by a round on the new plan, not by termination."""
+
+    class CountingNotProgressingManager(NotProgressingManager):
+        def __init__(self) -> None:
+            super().__init__(max_round_count=10, max_stall_count=0, max_reset_count=1)
+            self.replan_calls = 0
+            self.progress_ledger_calls = 0
+
+        async def replan(self, magentic_context: MagenticContext) -> Message:
+            self.replan_calls += 1
+            return await super().replan(magentic_context)
+
+        async def create_progress_ledger(self, magentic_context: MagenticContext) -> MagenticProgressLedger:
+            self.progress_ledger_calls += 1
+            return await super().create_progress_ledger(magentic_context)
+
+    manager = CountingNotProgressingManager()
+    workflow = MagenticBuilder(participants=[DummyExec("agentA")], manager=manager).build()
+    result = await workflow.run("test limits")
+
+    outputs = result.get_outputs()
+    assert [output.text for output in outputs] == ["Workflow terminated due to reaching maximum reset count."]
+    assert manager.replan_calls == 1
+    # One round on the original plan, then one round on the replanned ledger before the limit stops the run.
+    assert manager.progress_ledger_calls == 2
+
+
 async def test_magentic_reset_gives_participants_a_fresh_session():
     """After a stall forces a reset and replan, participants must not see their earlier history."""
 

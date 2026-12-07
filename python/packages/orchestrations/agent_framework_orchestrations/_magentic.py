@@ -1197,6 +1197,14 @@ class MagenticOrchestrator(BaseGroupChatOrchestrator):
         if self._magentic_context is None:
             raise RuntimeError("Context not initialized")
 
+        max_reset_count = self._manager.max_reset_count
+        if max_reset_count is not None and self._magentic_context.reset_count >= max_reset_count:
+            # No resets left: stop instead of discarding progress for a plan that could not run.
+            await self._terminate_for_limit(
+                cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx), "reset"
+            )
+            return
+
         logger.debug("Magentic Orchestrator: Resetting and replanning")
 
         # Reset context
@@ -1278,27 +1286,29 @@ class MagenticOrchestrator(BaseGroupChatOrchestrator):
         if self._magentic_context is None:
             raise RuntimeError("Context not initialized")
 
-        hit_round_limit = self._max_rounds is not None and self._round_index >= self._max_rounds
-        hit_reset_limit = (
-            self._manager.max_reset_count is not None
-            and self._magentic_context.reset_count >= self._manager.max_reset_count
-        )
-
-        if hit_round_limit or hit_reset_limit:
-            limit_type = "round" if hit_round_limit else "reset"
-            logger.error(f"Magentic Orchestrator: Max {limit_type} count reached")
-
-            termination_message = Message(
-                role="assistant",
-                contents=[f"Workflow terminated due to reaching maximum {limit_type} count."],
-                author_name=MAGENTIC_MANAGER_NAME,
-            )
-            await self._yield_completion(ctx, termination_message)
-            self._terminated = True
-
+        # The reset limit is enforced in `_reset_and_replan`, when a reset is about to happen.
+        # Checking it here would end the run before the inner loop has used the replanned ledger,
+        # and with `max_reset_count=0` before any work at all.
+        if self._max_rounds is not None and self._round_index >= self._max_rounds:
+            await self._terminate_for_limit(ctx, "round")
             return False
 
         return True
+
+    async def _terminate_for_limit(
+        self,
+        ctx: WorkflowContext[Never, AgentResponse | AgentResponseUpdate],
+        limit_type: Literal["round", "reset"],
+    ) -> None:
+        """Yield the limit termination message and mark the workflow as terminated."""
+        logger.error(f"Magentic Orchestrator: Max {limit_type} count reached")
+        termination_message = Message(
+            role="assistant",
+            contents=[f"Workflow terminated due to reaching maximum {limit_type} count."],
+            author_name=MAGENTIC_MANAGER_NAME,
+        )
+        await self._yield_completion(ctx, termination_message)
+        self._terminated = True
 
     async def _reset_participants(self, ctx: WorkflowContext[MagenticResetSignal]) -> None:
         """Reset all participant executors."""

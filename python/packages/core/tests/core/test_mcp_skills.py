@@ -2125,6 +2125,84 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert [type(skill) for skill in skills] == [MCPSkill]
         assert reads == ["skill://index.json"]
 
+    @pytest.mark.parametrize("client_opts_in", [True, False])
+    async def test_tool_skills_source_selects_discovery_from_tool_connection(self, client_opts_in: bool) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        from agent_framework._mcp import MCPTool
+
+        server, reads = self._server()
+        extensions = [Skills()] if client_opts_in else []
+        async with Client(server, extensions=extensions) as client:
+            tool = MCPTool(name="host-skills", mcp_client=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+            skills = await tool.skills_source(max_skill_resources=4).get_skills(_SOURCE_CTX)
+
+        if client_opts_in:
+            assert len(skills) == 1
+            assert isinstance(skills[0], _ListedMCPSkill)
+            assert skills[0].server_name == "host-skills"
+            assert reads == []
+        else:
+            assert [type(skill) for skill in skills] == [MCPSkill]
+            assert reads == ["skill://index.json"]
+
+    async def test_tool_skills_source_keeps_caller_owned_session_legacy_only(self) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        from agent_framework._mcp import MCPTool
+
+        server, reads = self._server()
+        async with Client(server, extensions=[Skills()]) as client:
+            tool = MCPTool(name="host-skills", session=client.session)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+            skills = await tool.skills_source().get_skills(_SOURCE_CTX)
+
+        assert [type(skill) for skill in skills] == [MCPSkill]
+        assert reads == ["skill://index.json"]
+
+    async def test_tool_skills_source_requires_connection_and_rejects_connection_overrides(self) -> None:
+        from agent_framework._mcp import MCPTool
+
+        tool = MCPTool(name="host-skills")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+
+        with pytest.raises(TypeError, match="unsupported option.*client"):
+            tool.skills_source(client=_make_client())  # type: ignore[call-arg]
+        with pytest.raises(RuntimeError, match="must be connected"):
+            await tool.skills_source().get_skills(_SOURCE_CTX)
+
+    async def test_cached_listed_skill_rebinds_to_reconnected_client(self) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        from agent_framework._mcp import MCPTool, _ClientMCPConnection  # pyright: ignore[reportPrivateUsage]
+
+        old_server, old_reads = self._server()
+        new_server, new_reads = self._server()
+        async with Client(old_server, extensions=[Skills()]) as old_client:
+            tool = MCPTool(name="host-skills", mcp_client=old_client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+            skills = await CachingSkillsSource(tool.skills_source()).get_skills(_SOURCE_CTX)
+        async with Client(new_server, extensions=[Skills()]) as new_client:
+            tool._connection = _ClientMCPConnection(new_client, is_framework_owned=False)  # pyright: ignore[reportPrivateUsage]
+            assert await skills[0].get_content() == SAMPLE_SKILL_MD
+
+        assert old_reads == []
+        assert new_reads == ["skill://unit-converter/SKILL.md"]
+
+    async def test_cached_listed_skill_does_not_downgrade_after_reconnect(self) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        from agent_framework._mcp import MCPTool, _ClientMCPConnection  # pyright: ignore[reportPrivateUsage]
+
+        old_server, _ = self._server()
+        new_server, new_reads = self._server()
+        async with Client(old_server, extensions=[Skills()]) as old_client:
+            tool = MCPTool(name="host-skills", mcp_client=old_client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+            skills = await tool.skills_source().get_skills(_SOURCE_CTX)
+        async with Client(new_server) as new_client:
+            tool._connection = _ClientMCPConnection(new_client, is_framework_owned=False)  # pyright: ignore[reportPrivateUsage]
+            with pytest.raises(RuntimeError, match="no longer negotiates"):
+                await skills[0].get_content()
+
+        assert new_reads == []
+
     @pytest.mark.parametrize("failure", ["error", "invalid"])
     @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
     async def test_failed_extension_never_falls_back_to_index(

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from inspect import currentframe, isawaitable
-from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, TypeAlias, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, TypeAlias, TypedDict, TypeVar, Unpack, cast
 
 if sys.version_info >= (3, 13):
     from warnings import deprecated  # pragma: no cover
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
 
     from ._clients import SupportsChatGetResponse
     from ._middleware import FunctionInvocationContext
+    from ._skills import MCPSkillsSource, _SkillResultAdapterFactory  # pyright: ignore[reportPrivateUsage]
 
 
 logger = logging.getLogger(__name__)
@@ -948,6 +949,19 @@ class MCPSkillsExtension(MCPExtension):
     """Enables the MCP SDK ``Skills`` extension on framework-created MCP Clients."""
 
 
+class _MCPSkillsSourceOptions(TypedDict, total=False):
+    """Discovery and archive limits forwarded unchanged to :class:`MCPSkillsSource`."""
+
+    max_discovery_items: int | None
+    max_skill_resources: int
+    max_skill_size_bytes: int
+    archive_resource_extensions: tuple[str, ...] | None
+    archive_resource_search_depth: int
+    archive_max_file_count: int
+    archive_max_size_bytes: int
+    archive_max_uncompressed_size_bytes: int
+
+
 def _normalize_additional_tool_argument_names(
     additional_tool_argument_names: Sequence[str] | Mapping[str, Sequence[str]] | None,
 ) -> tuple[set[str], dict[str, set[str]]]:
@@ -1490,6 +1504,73 @@ class MCPTool:
             )
         warnings.warn(_MCP_SESSION_DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=2)
         self._connection = _SessionMCPConnection(value) if value is not None else None
+
+    @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
+    def skills_source(self, **options: Unpack[_MCPSkillsSourceOptions]) -> MCPSkillsSource:
+        """Create an MCP Skills source that reads through this tool's current connection.
+
+        The source resolves the tool's connection on every discovery and resource
+        read, so it follows framework-owned reconnects. Skills it lists carry this
+        tool's ``name`` as their server identity and read through the current
+        Client while it still negotiates the Skills extension.
+
+        Discovery uses ``skills/list`` only when the Client registered the SDK
+        ``Skills()`` extension and the server advertises it. Framework-created
+        Clients register it when the tool is created with
+        ``extensions=[MCPSkillsExtension()]``; a caller-supplied ``mcp_client`` must
+        already include it. A deprecated caller-owned ``ClientSession`` uses only the
+        legacy ``skill://index.json`` index.
+
+        Keyword Args:
+            options: Discovery and archive limits forwarded unchanged to
+                :class:`MCPSkillsSource`, such as ``max_discovery_items``,
+                ``max_skill_resources``, and ``archive_max_size_bytes``.
+
+        Returns:
+            An :class:`MCPSkillsSource` for use with :class:`SkillsProvider`.
+
+        Raises:
+            TypeError: When an option is not a supported :class:`MCPSkillsSource` limit.
+            RuntimeError: When the source is read while this tool is disconnected.
+
+        Examples:
+            .. code-block:: python
+
+                from agent_framework import MCPSkillsExtension, MCPStreamableHTTPTool, SkillsProvider
+
+                tool = MCPStreamableHTTPTool("docs", url="https://example.com/mcp", extensions=[MCPSkillsExtension()])
+                async with tool:
+                    skills_provider = SkillsProvider(tool.skills_source())
+        """
+        return self._create_skills_source(options, result_adapter_factory=None)
+
+    def _create_skills_source(
+        self,
+        options: _MCPSkillsSourceOptions,
+        *,
+        result_adapter_factory: _SkillResultAdapterFactory | None,
+    ) -> MCPSkillsSource:
+        from ._skills import MCPSkillsSource
+
+        unsupported = sorted(set(options) - set(_MCPSkillsSourceOptions.__annotations__))
+        if unsupported:
+            raise TypeError(f"skills_source() got unsupported option(s): {', '.join(unsupported)}.")
+        return MCPSkillsSource(
+            session_provider=self._current_skills_connection,
+            _result_adapter_factory=result_adapter_factory,
+            server_label=self.name,
+            **options,
+        )
+
+    def _current_skills_connection(self) -> Client | ClientSession:
+        connection = self._connection
+        if connection is None:
+            raise RuntimeError(f"MCP tool '{self.name}' must be connected before reading MCP Skills.")
+        if connection.client is not None:
+            return connection.client
+        if connection.session is not None:
+            return connection.session
+        raise RuntimeError("The active MCP connection cannot read Skills resources.")
 
     def _mcp_base_span_attributes(self) -> dict[str, Any]:
         """Return base MCP span attributes shared across all operations.

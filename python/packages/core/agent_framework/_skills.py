@@ -5209,7 +5209,8 @@ class _ListedMCPSkill(MCPSkill):
         advertised_skill: MCPListedSkill,
         *,
         server_name: str | None,
-        client: Client,
+        client: Client | None = None,
+        session_provider: Callable[[], Client] | None = None,
         max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES,
         max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
@@ -5242,6 +5243,7 @@ class _ListedMCPSkill(MCPSkill):
             ),
             skill_md_uri=self._advertised_skill.uri,
             client=client,
+            session_provider=session_provider,
             _result_adapter_factory=_result_adapter_factory,
         )
 
@@ -5252,7 +5254,10 @@ class _ListedMCPSkill(MCPSkill):
 
     @property
     def server_name(self) -> str | None:
-        """Return the host-assigned server label, else the server's untrusted ``serverInfo.name``, or ``None``."""
+        """Return the host-assigned server label, else the server's untrusted ``serverInfo.name``, or ``None``.
+
+        Skills obtained through :meth:`MCPTool.skills_source` use the tool's ``name`` as the label.
+        """
         return self._server_name
 
     @property
@@ -5992,10 +5997,12 @@ class MCPSkillsSource(SkillsSource):
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
         at construction to opt into the Skills extension; this source never modifies
         their extension registration. MCP tools register it when created with
-        ``extensions=[MCPSkillsExtension()]``.
+        ``extensions=[MCPSkillsExtension()]``; use :meth:`MCPTool.skills_source`
+        to create a source that follows the tool's current connection.
         Caller-owned ``ClientSession`` connections remain legacy-only
-        (``skill://index.json``). Listed skills stay bound to the Client they
-        were listed on.
+        (``skill://index.json``). Listed skills from a fixed Client stay bound to
+        it. Listed skills from a ``session_provider`` source read through the
+        provider's current Client while it still negotiates the Skills extension.
 
     Archive digests:
         An archive entry's non-null ``digest`` must be ``sha256:`` followed by
@@ -6078,6 +6085,9 @@ class MCPSkillsSource(SkillsSource):
                 high-level Client or low-level ClientSession. It is resolved on
                 every discovery and on-demand fetch, so cached skills can follow
                 a replacement connection without reading ``MCPTool.session``.
+                Extension-listed skills follow a replacement Client only while it
+                still negotiates the Skills extension; otherwise their reads fail
+                without falling back to the legacy index.
                 MCPSkillsSource borrows every returned connection and never enters
                 or closes it.
             server_label: Host-assigned label recorded as each extension-listed
@@ -6126,6 +6136,7 @@ class MCPSkillsSource(SkillsSource):
 
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
         self._server_label = server_label
+        self._follows_connection = session_provider is not None
         self._result_adapter_factory = _result_adapter_factory
         self._max_discovery_items = max_discovery_items
         self._max_skill_resources = max_skill_resources
@@ -6238,6 +6249,7 @@ class MCPSkillsSource(SkillsSource):
 
         server_info = client.server_info
         server_name = self._server_label or (server_info.name if server_info is not None else None)
+        listed_client_provider = self._listed_client_provider(client) if self._follows_connection else None
 
         skills: list[Skill] = []
         for advertised_skill in advertised_skills:
@@ -6245,7 +6257,8 @@ class MCPSkillsSource(SkillsSource):
                 skill = _ListedMCPSkill(
                     advertised_skill,
                     server_name=server_name,
-                    client=client,
+                    client=client if listed_client_provider is None else None,
+                    session_provider=listed_client_provider,
                     max_skill_resources=self._max_skill_resources,
                     max_skill_size_bytes=self._max_skill_size_bytes,
                     _result_adapter_factory=self._result_adapter_factory,
@@ -6266,6 +6279,23 @@ class MCPSkillsSource(SkillsSource):
 
         logger.info("Successfully listed %d skills from MCP server", len(skills))
         return skills
+
+    def _listed_client_provider(self, listed_client: Client) -> Callable[[], Client]:
+        """Return a provider that rebinds listed skills to the current Skills-capable Client."""
+
+        def current_client() -> Client:
+            connection = self._connection_provider()
+            current = connection.client
+            if current is listed_client:
+                return listed_client
+            if current is None or self._negotiated_skills_client(connection) is None:
+                raise RuntimeError(
+                    "The current MCP connection no longer negotiates the Skills extension; "
+                    "refresh the skills source before reading listed skills."
+                )
+            return current
+
+        return current_client
 
     async def _list_skills_pages(self, client: Client) -> list[MCPListedSkill]:
         """Fetch the complete skills catalog through the SDK, then apply the publication cap.

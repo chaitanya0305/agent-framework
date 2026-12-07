@@ -6720,11 +6720,12 @@ class SecureMCPToolProxy:
     def skills_source(self, **archive_options: Any) -> SkillsSource:
         """Create an MCP Skills source using this proxy's connection and IFC policy.
 
-        The source resolves the proxy's current MCP connection for every
-        discovery and resource read, so it follows framework-owned reconnects.
-        Skill content and resources use the same ``default_integrity`` and
-        ``server_ifc_policy`` as MCP tools and prompts. Direct
-        :class:`MCPSkillsSource` construction remains unlabeled.
+        Builds on :meth:`MCPTool.skills_source`: the source resolves the wrapped
+        tool's current MCP connection for every discovery and resource read, so
+        it follows framework-owned reconnects. Skill content and resources use
+        the same ``default_integrity`` and ``server_ifc_policy`` as MCP tools
+        and prompts. Direct :class:`MCPSkillsSource` construction and
+        ``MCPTool.skills_source()`` remain unlabeled.
 
         Keyword Args:
             archive_options: Archive-related ``MCPSkillsSource`` options such
@@ -6740,9 +6741,8 @@ class SecureMCPToolProxy:
             RuntimeError: When the source is read while the proxy is disconnected.
         """
         from ._mcp import _retain_mcp_result_security_meta  # pyright: ignore[reportPrivateUsage]
-        from ._skills import MCPSkillsSource
 
-        reserved = {"client", "session_provider", "_result_adapter_factory"}
+        reserved = {"client", "session_provider", "server_label", "_result_adapter_factory"}
         invalid = reserved.intersection(archive_options)
         if invalid:
             names = ", ".join(sorted(invalid))
@@ -6761,23 +6761,12 @@ class SecureMCPToolProxy:
                 server_ifc_policy,
             )
 
-        return MCPSkillsSource(
-            session_provider=self._current_skills_connection,
-            _result_adapter_factory=result_adapter_factory,
-            **archive_options,
+        return self._mcp_tool._create_skills_source(  # pyright: ignore[reportPrivateUsage]
+            archive_options,  # pyright: ignore[reportArgumentType]
+            result_adapter_factory=result_adapter_factory,
         )
 
     # -- Internal --
-
-    def _current_skills_connection(self) -> Any:
-        connection = self._mcp_tool._connection  # pyright: ignore[reportPrivateUsage]
-        if connection is None:
-            raise RuntimeError("SecureMCPToolProxy must be connected before reading MCP Skills.")
-        if connection.client is not None:
-            return connection.client
-        if connection.session is not None:
-            return connection.session
-        raise RuntimeError("The active MCP connection cannot read Skills resources.")
 
     def _bind_function_load_callback(self) -> bool:
         current = self._mcp_tool._function_load_callback  # pyright: ignore[reportPrivateUsage]

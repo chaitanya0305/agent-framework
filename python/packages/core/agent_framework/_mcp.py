@@ -69,7 +69,7 @@ if TYPE_CHECKING:
 
     from ._clients import SupportsChatGetResponse
     from ._middleware import FunctionInvocationContext
-    from ._skills import MCPSkillsSource, _SkillResultAdapterFactory  # pyright: ignore[reportPrivateUsage]
+    from ._skills import MCPSkillsSource, _MCPSkillsOperationScope, _SkillResultAdapterFactory  # pyright: ignore[reportPrivateUsage]
 
 
 logger = logging.getLogger(__name__)
@@ -612,11 +612,7 @@ def _mcp_tool_result_meta(
 
 def _capture_mcp_result(owner: object, mcp_type: Any) -> None:
     runtime_context = _mcp_tool_runtime_context.get()
-    capture = (
-        runtime_context.result_capture
-        if runtime_context is not None and runtime_context.owner is owner
-        else None
-    )
+    capture = runtime_context.result_capture if runtime_context is not None and runtime_context.owner is owner else None
     if capture is not None:
         capture.record(mcp_type)
 
@@ -1558,9 +1554,13 @@ class MCPTool:
         return MCPSkillsSource(
             session_provider=self._current_skills_connection,
             _result_adapter_factory=result_adapter_factory,
+            _operation_scope=self._skills_operation_scope(),
             server_label=self.name,
             **options,
         )
+
+    def _skills_operation_scope(self) -> _MCPSkillsOperationScope | None:
+        return None
 
     def _current_skills_connection(self) -> Client | ClientSession:
         connection = self._connection
@@ -1661,9 +1661,7 @@ class MCPTool:
 
         runtime_context = _mcp_tool_runtime_context.get()
         capture = (
-            runtime_context.result_capture
-            if runtime_context is not None and runtime_context.owner is self
-            else None
+            runtime_context.result_capture if runtime_context is not None and runtime_context.owner is self else None
         )
         if capture is not None:
             capture.prepare_security_meta(mcp_type)
@@ -5383,9 +5381,7 @@ class MCPStreamableHTTPTool(MCPTool):
         """
         runtime_context = _mcp_tool_runtime_context.get()
         header_kwargs = (
-            runtime_context.runtime_kwargs
-            if runtime_context is not None and runtime_context.owner is self
-            else kwargs
+            runtime_context.runtime_kwargs if runtime_context is not None and runtime_context.owner is self else kwargs
         )
         headers = self._effective_headers(header_kwargs)
         with self._http_headers(headers, header_kwargs):

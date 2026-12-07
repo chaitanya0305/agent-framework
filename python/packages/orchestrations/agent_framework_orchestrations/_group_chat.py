@@ -506,7 +506,12 @@ class AgentBasedGroupChatOrchestrator(BaseGroupChatOrchestrator):
         resolved_run_kwargs: Any = ctx.get_state(RESOLVED_WORKFLOW_RUN_KWARGS_KEY)
         function_invocation_kwargs, client_kwargs = prepare_agent_run_args(self.id, raw_run_kwargs, resolved_run_kwargs)
 
+        # Set once the agent run itself succeeds. A failed run does not save its input to the
+        # session, so a retry after one must resend that input instead of only an error note.
+        agent_run_completed = False
+
         async def _invoke_agent_helper(conversation: list[Message]) -> AgentOrchestrationOutput:
+            nonlocal agent_run_completed
             # Run the agent in non-streaming mode for simplicity
             agent_response = await self._agent.run(
                 messages=conversation,
@@ -515,6 +520,7 @@ class AgentBasedGroupChatOrchestrator(BaseGroupChatOrchestrator):
                 function_invocation_kwargs=function_invocation_kwargs,
                 client_kwargs=client_kwargs,
             )
+            agent_run_completed = True
             # Parse and validate the structured output
             agent_orchestration_output = self._parse_agent_output(agent_response)
 
@@ -551,6 +557,7 @@ class AgentBasedGroupChatOrchestrator(BaseGroupChatOrchestrator):
 
         retry_attempts = self._retry_attempts
         while True:
+            agent_run_completed = False
             try:
                 return await _invoke_agent_helper(current_conversation)
             except Exception as ex:
@@ -559,7 +566,12 @@ class AgentBasedGroupChatOrchestrator(BaseGroupChatOrchestrator):
                     raise
                 retry_attempts -= 1
                 logger.debug(f"Retrying agent orchestration invocation, attempts left: {retry_attempts}")
-                # We don't need the full conversation since the thread should maintain history
+                if not agent_run_completed:
+                    # The run failed before producing a response, so the session did not record
+                    # this conversation. Resend it unchanged, or the manager loses these messages.
+                    continue
+                # The run succeeded but its output was rejected. The session already holds the
+                # conversation and the rejected reply, so only the error note is needed.
                 current_conversation = [
                     Message(
                         role="user",

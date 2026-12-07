@@ -14,6 +14,7 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentSession,
     BaseAgent,
+    BaseChatClient,
     ChatResponse,
     ChatResponseUpdate,
     Content,
@@ -847,6 +848,51 @@ class TestGroupChatWorkflow:
         assert "unknown participant 'Writer'" in manager.received[1][0].text
         # The corrected pick reached the participant before the manager terminated.
         assert any(m.author_name == "writer" and m.text == "draft" for m in manager.received[2])
+
+    async def test_agent_manager_retry_after_failed_run_keeps_conversation(self) -> None:
+        """A manager call that fails before responding must be retried with the same conversation.
+
+        The failed run saves nothing to the manager's session, so a retry that sends only an
+        error note would hide the participant's latest reply from the manager.
+        """
+
+        class FlakyManagerClient(BaseChatClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls: list[list[str]] = []
+
+            def _inner_get_response(self, *, messages: Any, stream: bool, options: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+                self.calls.append([m.text for m in messages])
+                call_number = len(self.calls)
+
+                async def _get() -> ChatResponse:
+                    if call_number == 2:
+                        raise ConnectionError("transient failure")
+                    if call_number == 1:
+                        payload = {"terminate": False, "reason": "delegate", "next_speaker": "writer"}
+                    else:
+                        payload = {"terminate": True, "reason": "done", "final_message": "finished"}
+                    return ChatResponse(messages=Message(role="assistant", contents=[json.dumps(payload)]))
+
+                return _get()
+
+        client = FlakyManagerClient()
+        manager = Agent(client=client, name="manager")
+        writer = StubAgent("writer", "writer draft")
+        orchestrator = AgentBasedGroupChatOrchestrator(
+            agent=manager,
+            participant_registry=ParticipantRegistry([AgentExecutor(writer)]),
+            retry_attempts=1,
+        )
+
+        workflow = GroupChatBuilder(participants=[writer], orchestrator=orchestrator).build()
+        result = await workflow.run("test task")
+
+        assert [output.text for output in result.get_outputs()] == ["finished"]
+        assert len(client.calls) == 3
+        # The retried call still carries the writer's reply that the failed call was judging.
+        assert "writer draft" in client.calls[2]
+        assert not any("could not be parsed" in text for text in client.calls[2])
 
 
 class TestCheckpointing:
